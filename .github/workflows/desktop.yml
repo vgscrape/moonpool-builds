@@ -1,0 +1,144 @@
+# Moonpool's Mac and Linux builds, run here because a public repo's Actions minutes are free and the private
+# vgscrape/term-editor-rs's ran out. The source is checked out from that repo with the MOONPOOL_SRC secret (a read-only
+# deploy key to it alone). Each package is locked with the MOONPOOL_BOX secret (box.mjs) before upload, kept one day,
+# and deleted once downloaded.
+# The linux and macos jobs are kept in step with term-editor-rs's .github/workflows/release.yml.
+name: desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: commit or tag of vgscrape/term-editor-rs to build
+        required: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    # Named explicitly so Actions adds pipefail: a crash piped through tee otherwise passes.
+    shell: bash
+
+jobs:
+  linux:
+    # 22.04's glibc (2.35) is the oldest the runners offer, so the binary runs on more distros.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: vgscrape/term-editor-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.MOONPOOL_SRC }}
+      - uses: actions/checkout@v4
+        with:
+          path: builds
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System libraries
+        # ALSA for cpal; xkbcommon, Wayland and X11 for winit; Xvfb and Mesa's software
+        # Vulkan (lavapipe) so the snapshot can run on a runner with no GPU or display.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev xvfb mesa-vulkan-drivers fonts-dejavu-core
+      - run: cargo build --release
+      - name: Snapshot
+        run: |
+          xvfb-run -a -s "-screen 0 1280x720x24" ./target/release/moonpool --snap snap-linux.png \
+            --size 1280x720 --frames 90 --type 'fn main() {\n    hello moonpool\n}' | tee snap-linux.json
+      - name: Package
+        run: |
+          v=$(cargo pkgid | sed 's/.*[#@]//')
+          d=moonpool-$v-linux-x86_64
+          mkdir $d
+          cp target/release/moonpool assets/linux/moonpool.desktop assets/icon/moonpool.png $d/
+          cp assets/linux/INSTALL.txt $d/
+          tar czf $d.tar.gz $d
+      - name: Lock the package
+        env:
+          MOONPOOL_BOX: ${{ secrets.MOONPOOL_BOX }}
+        run: node builds/box.mjs lock moonpool-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            moonpool-*.tar.gz.box
+            snap-linux.*
+          retention-days: 1
+      # Last and on its own clock: with no GPU, Mesa draws the snapshot tests in software and
+      # they take 40 minutes or more, which once ran the whole job out of time before packaging.
+      - name: Tests
+        continue-on-error: true
+        timeout-minutes: 60
+        run: xvfb-run -a -s "-screen 0 1280x720x24" cargo test --release -- --test-threads=1 2>&1 | tee tests-linux.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-tests
+          path: tests-linux.txt
+          retention-days: 1
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: vgscrape/term-editor-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.MOONPOOL_SRC }}
+      - uses: actions/checkout@v4
+        with:
+          path: builds
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build both architectures
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          lipo -create -output moonpool target/aarch64-apple-darwin/release/moonpool target/x86_64-apple-darwin/release/moonpool
+          lipo -info moonpool
+      - name: Snapshot
+        run: |
+          ./moonpool --snap snap-macos.png --size 1280x720 --frames 90 \
+            --type 'fn main() {\n    hello moonpool\n}' | tee snap-macos.json
+      - name: Tests
+        continue-on-error: true
+        run: cargo test --release --target aarch64-apple-darwin -- --test-threads=1 2>&1 | tee tests-macos.txt
+      - name: App bundle and disk image
+        run: |
+          v=$(cargo pkgid | sed 's/.*[#@]//')
+          app=Moonpool.app
+          mkdir -p $app/Contents/MacOS $app/Contents/Resources
+          cp moonpool $app/Contents/MacOS/
+          sed "s/VERSION/$v/g" assets/macos/Info.plist > $app/Contents/Info.plist
+          set=moonpool.iconset
+          mkdir $set
+          for s in 16 32 128 256; do
+            sips -z $s $s assets/icon/moonpool.png --out $set/icon_${s}x${s}.png
+            sips -z $((s*2)) $((s*2)) assets/icon/moonpool.png --out $set/icon_${s}x${s}@2x.png
+          done
+          iconutil -c icns $set -o $app/Contents/Resources/moonpool.icns
+          # Ad-hoc signature: Apple Silicon refuses to run unsigned code at all. It is not a
+          # Developer ID, so Gatekeeper still asks on first open (right-click, Open).
+          codesign --force --deep --sign - $app
+          mkdir dmg
+          cp -R $app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname Moonpool -srcfolder dmg -ov -format UDZO moonpool-$v-macos-universal.dmg
+      - name: Lock the package
+        env:
+          MOONPOOL_BOX: ${{ secrets.MOONPOOL_BOX }}
+        run: node builds/box.mjs lock moonpool-*.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            moonpool-*.dmg.box
+            snap-macos.*
+            tests-macos.txt
+          retention-days: 1
